@@ -13,6 +13,32 @@ pub struct TagMeta {
     pub lyric: Option<String>,
 }
 
+pub fn write_flac_tags(path: &Path, meta: &TagMeta) -> Result<()> {
+    let mut tag = metaflac::Tag::read_from_path(path).map_err(std::io::Error::other)?;
+    for (key, value) in [
+        ("TITLE", &meta.title),
+        ("ARTIST", &meta.artists),
+        ("ALBUM", &meta.album),
+        ("SOURCE", &meta.source),
+    ] {
+        if !value.is_empty() {
+            tag.set_vorbis(key, vec![value.as_str()]);
+        }
+    }
+    if let Some(lyric) = &meta.lyric {
+        tag.set_vorbis("LYRICS", vec![lyric.as_str()]);
+    }
+    if let Some(cover) = &meta.cover {
+        tag.add_picture(
+            &meta.cover_mime,
+            metaflac::block::PictureType::CoverFront,
+            cover.clone(),
+        );
+    }
+    tag.save().map_err(std::io::Error::other)?;
+    Ok(())
+}
+
 const FRAME_TITLE: &[u8; 4] = b"TIT2";
 const FRAME_ARTIST: &[u8; 4] = b"TPE1";
 const FRAME_ALBUM: &[u8; 4] = b"TALB";

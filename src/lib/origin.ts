@@ -23,9 +23,10 @@ export type OriginKind = 'original' | 'cover' | 'unknown'
  * 各源都没标就是 `unknown`，界面上不显示。
  */
 export function trackOrigin(track: {
-  variants?: { origin?: OriginMark | null }[]
+  variants?: { source?: string; origin?: OriginMark | null }[]
 }): OriginKind {
   const marks = (track.variants ?? [])
+    .filter((variant) => variant.source === 'netease')
     .map((variant) => variant.origin)
     .filter((mark): mark is OriginMark => mark === 'original' || mark === 'cover')
   if (marks.includes('original')) return 'original'
@@ -38,7 +39,7 @@ export function trackOrigin(track: {
  *
  * 返回的是键而不是成品文案：调用方在渲染时 `t()`，这样切换语言不用重建列表。
  */
-export function originLabelKey(track: { variants?: { origin?: OriginMark | null }[] }): string {
+export function originLabelKey(track: { variants?: { source?: string; origin?: OriginMark | null }[] }): string {
   const kind = trackOrigin(track)
   if (kind === 'original') return 'badge.original'
   if (kind === 'cover') return 'badge.cover'

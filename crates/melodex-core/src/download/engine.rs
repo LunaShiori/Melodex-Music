@@ -550,230 +550,274 @@ async fn execute(
             .map(|item| (item.source, item.source_id.clone())),
     );
 
-    let mut play: Option<crate::model::PlayUrl> = None;
-    let mut resolved: Option<(Source, String)> = None;
-    // 命中的那一档（音源 + 音质）也留一份：CDN 拒绝时可以原样再取一次新链接
-    let mut resolve_input: Option<(Variant, &'static quality::Quality)> = None;
-    // 记录信息量最大的失败原因（NeedLogin 比 QualityMissing 有用得多）
+    let mut attempted = std::collections::HashSet::new();
     let mut best: Option<Error> = None;
+    let (platform, play_source, play_id, extension, target) = 'download: loop {
+        let mut play: Option<crate::model::PlayUrl> = None;
+        let mut resolved: Option<(Source, String)> = None;
+        // 命中的那一档（音源 + 音质）也留一份：CDN 拒绝时可以原样再取一次新链接
+        let mut resolve_input: Option<(Variant, &'static quality::Quality)> = None;
 
-    'candidates: for (source, source_id) in candidates {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(Step::Canceled);
-        }
-        let platform = match inner.registry.get(source) {
-            Ok(platform) => platform,
-            Err(err) => {
-                keep_most_actionable(&mut best, err);
-                continue;
-            }
-        };
-        let mut ladder = quality::ladder(source, task.quality);
-        // 关掉自动降级时只试用户选中的那一档：宁可失败，也不要偷偷给个低音质
-        if !settings.auto_fallback && ladder.len() > 1 {
-            ladder.truncate(1);
-        }
-        let variant = Variant {
-            source,
-            id: source_id.clone(),
-            title: task.title.clone(),
-            artists: task.artists.clone(),
-            album: task.album.clone(),
-            duration_ms: task.duration_ms,
-            cover: task.cover.clone(),
-            bitrate: ladder
-                .first()
-                .map(|item| item.bitrate)
-                .unwrap_or(task.bitrate),
-            format: task.format.clone(),
-            size: 0,
-            fee: Fee::Unknown,
-            // 下载任务不关心原唱/翻唱标注
-            origin: None,
-            // 音质 id 由任务自带的 source_id 决定，不需要额外别名
-            alt_ids: Vec::new(),
-            // 下载任务只带 songmid，不带 media_mid：QQ 的 resolve 发现它是 None
-            // 会自己去歌曲详情里补真实值，比把搜索结果的 mid 一路传下来更可靠
-            // （歌单接口干脆不给 media_mid）。
-            media_mid: None,
-            // 下载链路不关心热度，占位即可
-            popularity: 0,
-        };
-        for item in ladder {
+        'candidates: for (source, source_id) in candidates.iter().cloned() {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(Step::Canceled);
             }
-            match platform.resolve(&variant, item).await {
-                Ok(result) => {
-                    resolved = Some((source, source_id));
-                    resolve_input = Some((variant.clone(), item));
-                    play = Some(result);
-                    break 'candidates;
+            let platform = match inner.registry.get(source) {
+                Ok(platform) => platform,
+                Err(err) => {
+                    keep_most_actionable(&mut best, err);
+                    continue;
                 }
-                Err(err) => keep_most_actionable(&mut best, err),
+            };
+            let mut ladder = quality::ladder(source, task.quality);
+            // 关掉自动降级时只试用户选中的那一档：宁可失败，也不要偷偷给个低音质
+            if !settings.auto_fallback && ladder.len() > 1 {
+                ladder.truncate(1);
+            }
+            let variant = Variant {
+                source,
+                id: source_id.clone(),
+                title: task.title.clone(),
+                artists: task.artists.clone(),
+                album: task.album.clone(),
+                duration_ms: task.duration_ms,
+                cover: task.cover.clone(),
+                bitrate: ladder
+                    .first()
+                    .map(|item| item.bitrate)
+                    .unwrap_or(task.bitrate),
+                format: task.format.clone(),
+                size: 0,
+                fee: Fee::Unknown,
+                // 下载任务不关心原唱/翻唱标注
+                origin: None,
+                // 音质 id 由任务自带的 source_id 决定，不需要额外别名
+                alt_ids: Vec::new(),
+                // 下载任务只带 songmid，不带 media_mid：QQ 的 resolve 发现它是 None
+                // 会自己去歌曲详情里补真实值，比把搜索结果的 mid 一路传下来更可靠
+                // （歌单接口干脆不给 media_mid）。
+                media_mid: None,
+                // 下载链路不关心热度，占位即可
+                popularity: 0,
+            };
+            for item in ladder {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(Step::Canceled);
+                }
+                if !attempted.insert((source, source_id.clone(), item.code)) {
+                    continue;
+                }
+                match platform.resolve(&variant, item).await {
+                    Ok(result) => {
+                        resolved = Some((source, source_id));
+                        resolve_input = Some((variant.clone(), item));
+                        play = Some(result);
+                        break 'candidates;
+                    }
+                    Err(err) => keep_most_actionable(&mut best, err),
+                }
             }
         }
-    }
 
-    let play = match play {
-        Some(play) => play,
-        None => {
-            return Err(best.unwrap_or_else(|| Error::unavailable(task.source, Reason::Unknown)))
+        let play = match play {
+            Some(play) => play,
+            None => {
+                return Err(best.unwrap_or_else(|| Error::unavailable(task.source, Reason::Unknown)))
+            }
+        };
+
+        let extension = normalize_ext(&play.format);
+        // 后面取歌词要用「实际拿到链接的那个音源」，换过源时不能再用首选源的 ID
+        let (play_source, play_id) = resolved
+            .clone()
+            .unwrap_or_else(|| (task.source, task.source_id.clone()));
+        let platform = inner.registry.get(play_source)?;
+        let switched = resolved.as_ref().map(|(source, _)| *source != task.source);
+        inner.mutate(id, |task| {
+            task.format = extension.clone();
+            task.bitrate = play.bitrate;
+            task.resolved_source = resolved.as_ref().map(|(source, _)| *source);
+            task.error = None;
+            task.fail_reason = None;
+        });
+        if let Some(true) = switched {
+            if let Some((source, _)) = resolved.as_ref() {
+                inner.notice(
+                    NoticeLevel::Info,
+                    format!(
+                        "《{}》原音源不可用，已自动改用{}",
+                        task.title,
+                        source.label()
+                    ),
+                );
+            }
         }
-    };
 
-    let extension = normalize_ext(&play.format);
-    // 后面取歌词要用「实际拿到链接的那个音源」，换过源时不能再用首选源的 ID
-    let (play_source, play_id) = resolved
-        .clone()
-        .unwrap_or_else(|| (task.source, task.source_id.clone()));
-    let platform = inner.registry.get(play_source)?;
-    let switched = resolved.as_ref().map(|(source, _)| *source != task.source);
-    inner.mutate(id, |task| {
-        task.format = extension.clone();
-        task.bitrate = play.bitrate;
-        task.resolved_source = resolved.as_ref().map(|(source, _)| *source);
-        task.error = None;
-        task.fail_reason = None;
-    });
-    if let Some(true) = switched {
-        if let Some((source, _)) = resolved.as_ref() {
+        // 2) 目标路径与重复策略
+        let dir = if settings.download_dir.trim().is_empty() {
+            default_download_dir()
+        } else {
+            PathBuf::from(settings.download_dir.trim())
+        };
+        tokio::fs::create_dir_all(&dir).await?;
+        let stem = naming::render(
+            &settings.naming_template,
+            &NamingContext {
+                title: &task.title,
+                artists: &task.artists,
+                album: &task.album,
+                source: task.source.id(),
+                bitrate: play.bitrate,
+                index: 0,
+                artist_separator: &settings.artist_separator,
+            },
+        );
+        let target =
+            match naming::resolve_target(&dir, &stem, &extension, settings.duplicate_policy) {
+                Resolution::Skip(path) => {
+                    return Ok(Step::Skipped(path.to_string_lossy().into_owned()))
+                }
+                Resolution::Write(path) => path,
+            };
+        let part = dir.join(format!("{stem}.{extension}.part"));
+
+        // 3) 下载
+        inner.mutate(id, |task| {
+            task.mark(TaskState::Downloading);
+            task.total = play.size;
+            task.downloaded = 0;
+        });
+
+        let mut last_emit = Instant::now();
+        let mut last_bytes = 0u64;
+        let mut last_at = Instant::now();
+        let progress_inner = inner.clone();
+        let progress_id = id.to_string();
+        let download_client = inner.client();
+        // 播放走本地回环代理时这些头由代理补上；下载是自己发请求，必须自己带。
+        // QQ 的 CDN 不带 Referer(https://y.qq.com/) 会直接 403，这就是「直链被拒」的来源。
+        let stream_headers = platform.stream_headers();
+        let mut on_progress = move |downloaded: u64, total: u64| {
+            let now = Instant::now();
+            if now.duration_since(last_emit) < Duration::from_millis(240) {
+                return;
+            }
+            let elapsed = now.duration_since(last_at).as_secs_f64();
+            let speed = if elapsed > 0.2 {
+                ((downloaded.saturating_sub(last_bytes)) as f64 / elapsed) as u64
+            } else {
+                0
+            };
+            last_bytes = downloaded;
+            last_at = now;
+            last_emit = now;
+            progress_inner.mutate(&progress_id, |task| {
+                task.downloaded = downloaded;
+                if total > 0 {
+                    task.total = total;
+                }
+                task.speed_bps = speed;
+            });
+        };
+
+        let mut url = play.url.clone();
+        let mut ekey = play.ekey.clone();
+        let mut refreshed_once = false;
+        let outcome = loop {
+            let attempt = transfer::download(
+                &download_client,
+                &url,
+                stream_headers,
+                &part,
+                cancel,
+                pause,
+                ekey.as_deref(),
+                // 限速按 KB/s 配置，核心内部统一用 B/s；0 表示不限速
+                (settings.speed_limit_kbps as u64) * 1024,
+                &mut on_progress,
+            )
+            .await;
+            match attempt {
+                Ok(outcome) => break outcome,
+                // 403/404：大概率是链接过期，或取链与下载走了不同出口 IP。
+                // 重取一次链接再来；再不行才按「直链被拒」上报（可重试，也建议换音源）。
+                Err(Error::HttpStatus { status })
+                    if matches!(status, 403 | 404 | 410) && !refreshed_once =>
+                {
+                    refreshed_once = true;
+                    let (variant, item) = resolve_input
+                        .as_ref()
+                        .ok_or_else(|| Error::unavailable(play_source, Reason::LinkRejected))?;
+                    let fresh = match platform.resolve(variant, item).await {
+                        Ok(fresh) => fresh,
+                        Err(err) if play_source == Source::Qq && settings.auto_fallback => {
+                            keep_most_actionable(&mut best, err);
+                            let _ = tokio::fs::remove_file(&part).await;
+                            continue 'download;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    url = fresh.url;
+                    ekey = fresh.ekey;
+                    let _ = tokio::fs::remove_file(&part).await;
+                }
+                Err(Error::HttpStatus { status })
+                    if play_source == Source::Qq
+                        && settings.auto_fallback
+                        && matches!(status, 403 | 404 | 410) =>
+                {
+                    keep_most_actionable(
+                        &mut best,
+                        Error::unavailable_with(
+                            play_source,
+                            Reason::LinkRejected,
+                            format!("HTTP {status}"),
+                        ),
+                    );
+                    let _ = tokio::fs::remove_file(&part).await;
+                    continue 'download;
+                }
+                Err(Error::HttpStatus { status }) => {
+                    return Err(Error::unavailable_with(
+                        play_source,
+                        Reason::LinkRejected,
+                        format!("HTTP {status}"),
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
+        match outcome.outcome {
+            TransferOutcome::Paused => return Ok(Step::Paused),
+            TransferOutcome::Canceled => {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Ok(Step::Canceled);
+            }
+            TransferOutcome::Completed => {}
+        }
+
+        inner.mutate(id, |task| {
+            task.downloaded = outcome.downloaded;
+            if outcome.total > 0 {
+                task.total = outcome.total;
+            }
+        });
+
+        tokio::fs::rename(&part, &target).await?;
+
+        if play_source == task.source
+            && play.bitrate < task.bitrate
+            && settings.auto_fallback
+            && !switched.unwrap_or(false)
+        {
             inner.notice(
                 NoticeLevel::Info,
-                format!(
-                    "《{}》原音源不可用，已自动改用{}",
-                    task.title,
-                    source.label()
-                ),
+                format!("《{}》已改用可下载的较低音质", task.title),
             );
         }
-    }
-
-    // 2) 目标路径与重复策略
-    let dir = if settings.download_dir.trim().is_empty() {
-        default_download_dir()
-    } else {
-        PathBuf::from(settings.download_dir.trim())
+        break (platform, play_source, play_id, extension, target);
     };
-    tokio::fs::create_dir_all(&dir).await?;
-    let stem = naming::render(
-        &settings.naming_template,
-        &NamingContext {
-            title: &task.title,
-            artists: &task.artists,
-            album: &task.album,
-            source: task.source.id(),
-            bitrate: play.bitrate,
-            index: 0,
-            artist_separator: &settings.artist_separator,
-        },
-    );
-    let target = match naming::resolve_target(&dir, &stem, &extension, settings.duplicate_policy) {
-        Resolution::Skip(path) => return Ok(Step::Skipped(path.to_string_lossy().into_owned())),
-        Resolution::Write(path) => path,
-    };
-    let part = dir.join(format!("{stem}.{extension}.part"));
-
-    // 3) 下载
-    inner.mutate(id, |task| {
-        task.mark(TaskState::Downloading);
-        task.total = play.size;
-        task.downloaded = 0;
-    });
-
-    let mut last_emit = Instant::now();
-    let mut last_bytes = 0u64;
-    let mut last_at = Instant::now();
-    let progress_inner = inner.clone();
-    let progress_id = id.to_string();
-    let download_client = inner.client();
-    // 播放走本地回环代理时这些头由代理补上；下载是自己发请求，必须自己带。
-    // QQ 的 CDN 不带 Referer(https://y.qq.com/) 会直接 403，这就是「直链被拒」的来源。
-    let stream_headers = platform.stream_headers();
-    let mut on_progress = move |downloaded: u64, total: u64| {
-        let now = Instant::now();
-        if now.duration_since(last_emit) < Duration::from_millis(240) {
-            return;
-        }
-        let elapsed = now.duration_since(last_at).as_secs_f64();
-        let speed = if elapsed > 0.2 {
-            ((downloaded.saturating_sub(last_bytes)) as f64 / elapsed) as u64
-        } else {
-            0
-        };
-        last_bytes = downloaded;
-        last_at = now;
-        last_emit = now;
-        progress_inner.mutate(&progress_id, |task| {
-            task.downloaded = downloaded;
-            if total > 0 {
-                task.total = total;
-            }
-            task.speed_bps = speed;
-        });
-    };
-
-    let mut url = play.url.clone();
-    let mut ekey = play.ekey.clone();
-    let mut refreshed_once = false;
-    let outcome = loop {
-        let attempt = transfer::download(
-            &download_client,
-            &url,
-            stream_headers,
-            &part,
-            cancel,
-            pause,
-            ekey.as_deref(),
-            // 限速按 KB/s 配置，核心内部统一用 B/s；0 表示不限速
-            (settings.speed_limit_kbps as u64) * 1024,
-            &mut on_progress,
-        )
-        .await;
-        match attempt {
-            Ok(outcome) => break outcome,
-            // 403/404：大概率是链接过期，或取链与下载走了不同出口 IP。
-            // 重取一次链接再来；再不行才按「直链被拒」上报（可重试，也建议换音源）。
-            Err(Error::HttpStatus { status })
-                if (status == 403 || status == 404) && !refreshed_once =>
-            {
-                refreshed_once = true;
-                let (variant, item) = resolve_input
-                    .as_ref()
-                    .ok_or_else(|| Error::unavailable(play_source, Reason::LinkRejected))?;
-                let fresh = platform.resolve(variant, item).await?;
-                url = fresh.url;
-                ekey = fresh.ekey;
-                let _ = tokio::fs::remove_file(&part).await;
-            }
-            Err(Error::HttpStatus { status }) => {
-                return Err(Error::unavailable_with(
-                    play_source,
-                    Reason::LinkRejected,
-                    format!("HTTP {status}"),
-                ));
-            }
-            Err(err) => return Err(err),
-        }
-    };
-
-    match outcome.outcome {
-        TransferOutcome::Paused => return Ok(Step::Paused),
-        TransferOutcome::Canceled => {
-            let _ = tokio::fs::remove_file(&part).await;
-            return Ok(Step::Canceled);
-        }
-        TransferOutcome::Completed => {}
-    }
-
-    inner.mutate(id, |task| {
-        task.downloaded = outcome.downloaded;
-        if outcome.total > 0 {
-            task.total = outcome.total;
-        }
-    });
-
-    tokio::fs::rename(&part, &target).await?;
 
     // 4) 标签与歌词
     inner.mutate(id, |task| task.mark(TaskState::Tagging));
@@ -797,7 +841,7 @@ async fn execute(
         }
     }
 
-    if settings.write_tags && extension == "mp3" {
+    if settings.write_tags && matches!(extension.as_str(), "mp3" | "flac") {
         let cover = if settings.embed_cover {
             let cover_client = inner.client();
             fetch_cover(&cover_client, task.cover.as_deref()).await
@@ -808,14 +852,27 @@ async fn execute(
             title: task.title.clone(),
             artists: task.artists.join(&settings.artist_separator),
             album: task.album.clone(),
-            source: task.source.label().to_string(),
+            source: play_source.label().to_string(),
             cover,
             cover_mime: "image/jpeg".into(),
             lyric,
         };
         let path = target.clone();
         // 标签写入是纯同步 IO，丢到阻塞线程池避免卡住 runtime
-        let _ = tokio::task::spawn_blocking(move || tags::write_mp3_tags(&path, &meta)).await;
+        let written = tokio::task::spawn_blocking(move || {
+            if extension == "flac" {
+                tags::write_flac_tags(&path, &meta)
+            } else {
+                tags::write_mp3_tags(&path, &meta)
+            }
+        })
+        .await;
+        if !matches!(written, Ok(Ok(()))) {
+            inner.notice(
+                NoticeLevel::Info,
+                format!("《{}》已下载，但标签写入失败", task.title),
+            );
+        }
     }
 
     Ok(Step::Completed(target.to_string_lossy().into_owned()))

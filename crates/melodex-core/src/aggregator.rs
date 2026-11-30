@@ -202,7 +202,19 @@ fn same_song(track: &Track, variant: &Variant) -> bool {
 fn relevance(track: &Track, keyword: &str) -> i64 {
     let key = normalize_title(keyword);
     let title = normalize_title(&track.title);
-    let mut score = 0i64;
+    let searchable = format!(
+        "{} {} {}",
+        track.title,
+        track.artists.join(" "),
+        track.album
+    )
+    .to_lowercase();
+    let words: Vec<_> = keyword.split_whitespace().map(str::to_lowercase).collect();
+    let mut score = if !words.is_empty() && words.iter().all(|word| searchable.contains(word)) {
+        4000
+    } else {
+        0i64
+    };
     if title == key {
         score += 1_000;
     } else if title.starts_with(&key) {

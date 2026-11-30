@@ -340,6 +340,16 @@ impl MusicPlatform for QqMusic {
                 failure = Some(Reason::QualityMissing);
                 continue;
             }
+            if matches!(format.as_str(), "mflac" | "mgg")
+                && item
+                    .ekey
+                    .as_deref()
+                    .and_then(|key| umc_qmc::QMCv2Cipher::new_from_ekey(key.as_bytes()).ok())
+                    .is_none()
+            {
+                failure = Some(Reason::QualityMissing);
+                continue;
+            }
             return Ok(PlayUrl {
                 url: item.url.clone(),
                 bitrate: quality.bitrate,

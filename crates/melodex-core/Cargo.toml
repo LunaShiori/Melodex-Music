@@ -27,6 +27,7 @@ net = [
 tls = ["reqwest/rustls-tls", "tokio-tungstenite/rustls-tls-webpki-roots"]
 
 [dependencies]
+metaflac = "0.2"
 md-5 = { version = "0.10.6", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
